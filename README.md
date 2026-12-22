@@ -85,6 +85,10 @@ The page starts with the slots in the table above, as found on a real knob. If a
 
 The menu-bar icon also has **Pause**, **Open at login** and **Quit**.
 
+### When the Mac is locked
+
+The knob keeps doing the media actions set under *Everything else*, whichever app was in front, so you can change the volume or skip a track without unlocking. Parts set to a shortcut or to scrolling do nothing until you unlock, and the knob's own keys are kept out of the password field.
+
 ### Battery
 
 While the knob is connected over Bluetooth, Knob Agent shows its battery level in the menu and in the page header. It checks every 5 minutes and whenever you open the menu. At 20% or less, the percentage also appears next to the dial icon in the menu bar, and macOS shows a notification at 20% and again at 10%. The first time, macOS asks whether Knob Agent may send notifications.
@@ -195,6 +199,7 @@ Your settings are stored in `~/Library/Application Support/Knob Agent/config.jso
 ## How it works
 
 - **Catching the knob.** Knob Agent installs a macOS event tap. It removes the knob's key presses (F13, F16–F20 and ⌃⌥⇧⌘F13) before any app sees them, and lets every other key through untouched.
+- **While the Mac is locked.** macOS hides key presses from event taps while a password field is active, and the lock screen has one. So while the screen is locked, Knob Agent reads the same keys from the knob itself (IOHIDManager) and does only media actions. It also has macOS ignore those keys from the knob (a `UserKeyMapping` on that device only), because they would otherwise go into the password field, and removes that when you unlock.
 - **Sending the action.** It looks up the app in front, finds its profile (or *Everything else*), and posts the shortcut, scroll or media key as new events.
 - **Battery.** It reads the level macOS gets over Bluetooth, from `system_profiler SPBluetoothDataType`. Over Bluetooth the knob presents itself as `MINI_KEYBOARD`, with vendor ID 0x05AC and product ID 0x022C.
 - **The page.** Knob Agent serves the page and a small JSON API on `127.0.0.1:8850`. The page saves changes there and gets live events, knob turns and app switches, over a server-sent event stream. That's how Configuration mode lights up the drawing.

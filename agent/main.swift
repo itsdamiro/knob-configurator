@@ -3,6 +3,8 @@
 // on http://127.0.0.1:8850.
 
 import Cocoa
+import IOKit.hid
+import IOKit.hidsystem
 import Network
 import ServiceManagement
 import UserNotifications
@@ -56,6 +58,23 @@ func knobControl(keyCode: Int64, flags: CGEventFlags) -> String? {
     case 80: return "pressRight"  // F19
     default: return nil
     }
+}
+
+// The same keys as USB HID usages (keyboard page), as read from the knob itself while the Mac is locked.
+func knobControl(usage: Int, hyper: Bool) -> String? {
+    switch usage {
+    case 0x68: return hyper ? "topPress" : "bottomLeft" // ⌃⌥⇧⌘F13 / F13
+    case 0x6F: return "bottomRight" // F20
+    case 0x6C: return "topLeft"     // F17
+    case 0x6B: return "topRight"    // F16
+    case 0x6D: return "pressLeft"   // F18
+    case 0x6E: return "pressRight"  // F19
+    default: return nil
+    }
+}
+
+func screenIsLocked() -> Bool {
+    (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
 }
 
 // macOS virtual key codes (US layout positions).
@@ -244,7 +263,13 @@ final class Agent: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let front = NSWorkspace.shared.frontmostApplication
         let prof = profile(for: front?.bundleIdentifier)
         server?.broadcast(["type": "knob", "control": control, "profile": prof?.id ?? "default"])
-        if listening || paused { return }
+        if paused { return }
+        if screenIsLocked() {
+            // Media only: a shortcut would type into the password field.
+            if let action = config.defaultProfile.actions[control], action.type == "media" { perform(action) }
+            return
+        }
+        if listening { return }
         guard let action = prof?.actions[control] ?? config.defaultProfile.actions[control] else { return }
         perform(action)
     }
@@ -314,9 +339,103 @@ final class Agent: NSObject, NSApplicationDelegate, NSMenuDelegate {
             CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
             CGEvent.tapEnable(tap: tap, enable: true)
             NSLog("Knob Agent: listening for the knob")
+            openKnobDevice()
         } else {
             // Not allowed yet: try again until the user grants access in System Settings.
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.tryCreateTap() }
+        }
+    }
+
+    // MARK: The lock screen
+    // The lock screen's password field turns on secure input, which hides every key press from event
+    // taps and sends them to that field instead. Reading the knob itself still works, so while the screen
+    // is locked, macOS is told to ignore the knob's keys and Knob Agent reads them from the device.
+
+    var hidManager: IOHIDManager?
+    var hidOpen = false
+    var heldModifiers: Set<Int> = []   // 0 control, 1 shift, 2 option, 3 command
+    var hyperSeen = false
+    var knobMuted = false              // macOS is ignoring the knob's keys
+
+    func openKnobDevice() {
+        if hidOpen { return }
+        let manager = hidManager ?? IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+        if hidManager == nil {
+            hidManager = manager
+            // Cable or 2.4 GHz receiver, then Bluetooth. The Bluetooth IDs are also those of an Apple
+            // keyboard, so the name has to match too.
+            IOHIDManagerSetDeviceMatchingMultiple(manager, [
+                [kIOHIDVendorIDKey: 0x514C],
+                [kIOHIDVendorIDKey: 0x05AC, kIOHIDProductIDKey: 0x022C, kIOHIDProductKey: "MINI_KEYBOARD"],
+            ] as CFArray)
+            IOHIDManagerSetInputValueMatching(manager, [kIOHIDElementUsagePageKey: kHIDPage_KeyboardOrKeypad] as CFDictionary)
+            IOHIDManagerRegisterInputValueCallback(manager, { _, _, _, value in
+                let element = IOHIDValueGetElement(value)
+                agent.knobKey(usage: Int(IOHIDElementGetUsage(element)), down: IOHIDValueGetIntegerValue(value) != 0)
+            }, nil)
+            // A knob that wakes up or reconnects is a new device to macOS, so mute it again if needed.
+            IOHIDManagerRegisterDeviceMatchingCallback(manager, { _, _, _, _ in
+                agent.heldModifiers = []
+                for delay in [0.0, 1, 3] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { agent.muteKnob(screenIsLocked()) }
+                }
+            }, nil)
+            let center = DistributedNotificationCenter.default()
+            center.addObserver(self, selector: #selector(screenLocked), name: .init("com.apple.screenIsLocked"),
+                               object: nil, suspensionBehavior: .deliverImmediately)
+            center.addObserver(self, selector: #selector(screenUnlocked), name: .init("com.apple.screenIsUnlocked"),
+                               object: nil, suspensionBehavior: .deliverImmediately)
+            IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+        }
+        let result = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+        hidOpen = result == kIOReturnSuccess
+        if hidOpen { muteKnob(screenIsLocked()) } // also undoes a mute left behind if Knob Agent was killed while locked
+        else { NSLog("Knob Agent: can't read the knob while locked (0x%08x)", UInt32(bitPattern: result)) }
+    }
+
+    @objc func screenLocked() { muteKnob(true) }
+    @objc func screenUnlocked() { muteKnob(false) }
+    func applicationWillTerminate(_ note: Notification) { if knobMuted { muteKnob(false) } }
+
+    /// Has macOS turn the knob's F-keys into nothing (or stop doing so), for the knob only. Any other key
+    /// mapping set on the knob is kept. The device itself still reports the keys to knobKey().
+    func muteKnob(_ mute: Bool) {
+        guard hidOpen else { return }
+        let source = "HIDKeyboardModifierMappingSrc", target = "HIDKeyboardModifierMappingDst"
+        let page = 0x7_0000_0000, nothing = page // usage 0 on the keyboard page: no key
+        let ours = [0x68, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F].map { page | $0 }
+        let client = IOHIDEventSystemClientCreateSimpleClient(kCFAllocatorDefault)
+        for service in IOHIDEventSystemClientCopyServices(client) as? [IOHIDServiceClient] ?? [] {
+            func property(_ key: String) -> Any? { IOHIDServiceClientCopyProperty(service, key as CFString) }
+            let vendor = property(kIOHIDVendorIDKey) as? Int
+            guard vendor == 0x514C || (vendor == 0x05AC && property(kIOHIDProductKey) as? String == "MINI_KEYBOARD") else { continue }
+            var map = (property("UserKeyMapping") as? [[String: Int]] ?? []).filter {
+                !(ours.contains($0[source] ?? 0) && $0[target] == nothing)
+            }
+            if mute { map += ours.map { [source: $0, target: nothing] } }
+            if !IOHIDServiceClientSetProperty(service, "UserKeyMapping" as CFString, map as CFArray) {
+                NSLog("Knob Agent: couldn't \(mute ? "mute" : "unmute") the knob")
+            }
+        }
+        knobMuted = mute
+    }
+
+    func knobKey(usage: Int, down: Bool) {
+        if (0xE0...0xE7).contains(usage) {
+            let modifier = (usage - 0xE0) % 4
+            if down { heldModifiers.insert(modifier) } else { heldModifiers.remove(modifier) }
+            if heldModifiers.count == 4 { hyperSeen = true }
+            return
+        }
+        guard down, knobControl(usage: usage, hyper: false) != nil else { return }
+        // The modifiers and the key can come in either order within one report, so look once it's all in.
+        hyperSeen = heldModifiers.count == 4
+        DispatchQueue.main.async { [self] in
+            let locked = screenIsLocked()
+            // Still muted after unlocking: the event tap didn't get this key, so handle it here too.
+            guard locked || knobMuted, let control = knobControl(usage: usage, hyper: hyperSeen) else { return }
+            if locked != knobMuted { muteKnob(locked) }
+            handle(control: control)
         }
     }
 
@@ -533,7 +652,8 @@ let tapCallback: CGEventTapCallBack = { _, type, event, _ in
           event.getIntegerValueField(.eventSourceUserData) != ourEventTag,
           let control = knobControl(keyCode: event.getIntegerValueField(.keyboardEventKeycode), flags: event.flags)
     else { return Unmanaged.passUnretained(event) }
-    if type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+    if type == .keyDown && event.getIntegerValueField(.keyboardEventAutorepeat) == 0
+        && !(agent.hidOpen && screenIsLocked()) { // while locked, knobKey() handles it
         agent.handle(control: control)
     }
     return nil // swallow the knob's F-key
